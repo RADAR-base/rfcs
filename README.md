@@ -30,6 +30,7 @@ All merged RFCs live in `rfcs/`. Add an entry to the table below in your PR.
 | Number | Title | Status | Author | Link |
 |--------|-------|--------|--------|------|
 | 0001 | Sample RFC – Example Structure and Content | Draft | RADAR-base Team | rfcs/0001-sample-rfc.md |
+| 0010 | Relationship-based authorization with Ory Keto and Oathkeeper | Draft | Yatharth Ranjan | [rfcs/platform/0010-keto-oathkeeper-authorization.md](rfcs/platform/0010-keto-oathkeeper-authorization.md) |
 
 Governance
 ----------
