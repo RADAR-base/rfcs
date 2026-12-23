@@ -30,6 +30,7 @@ All merged RFCs live in `rfcs/`. Add an entry to the table below in your PR.
 | Number | Title | Status | Author | Link |
 |--------|-------|--------|--------|------|
 | 0001 | Sample RFC – Example Structure and Content | Draft | RADAR-base Team | rfcs/0001-sample-rfc.md |
+| 0011 | Gateway-decided authorization for radar-platform-backend | Draft | Yatharth Ranjan | [rfcs/platform/0011-gateway-decided-authorization.md](rfcs/platform/0011-gateway-decided-authorization.md) |
 
 Governance
 ----------
