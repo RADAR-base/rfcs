@@ -4,7 +4,7 @@ Title: Relationship-based authorization with Ory Keto and Oathkeeper
 Author(s): Yatharth Ranjan (@yatharthranjan)
 Status: Draft
 Created: 2026-12-17
-Updated: 2026-12-17
+Updated: 2026-12-23
 Discussion: See the pull request for this RFC
 ---
 
@@ -30,8 +30,8 @@ Non-Goals
 
 - Changing what any of the existing roles may do.
 - Replacing Kratos or Hydra, or changing how users sign in.
-- Removing roles from access tokens. They are still needed for filtered lists (see Open questions).
-- Evaluating every permission at the gateway. Many ManagementPortal routes name the project only in the request body.
+- Removing roles from access tokens. The `token` and `shadow` backends use them, and they make switching back possible.
+- Evaluating every permission at the gateway. Many ManagementPortal routes name the project only in the request body. [RFC 0011](0011-gateway-decided-authorization.md) proposes moving the project-scoped checks of `radar-platform-backend` to the gateway.
 - Protecting Kafka, the databases or other non-HTTP interfaces.
 
 Guide-level explanation
@@ -51,7 +51,7 @@ Code that asks `radar-auth` for a decision does not change. `AuthorizationOracle
 | `shadow` | Roles in the token; Keto is asked as well and differences are logged | Checking a deployment before switching |
 | `keto` | Keto | After shadow mode shows no differences |
 
-New services should not depend on `radar-auth`. They verify the short-lived identity token issued by Oathkeeper and ask Keto directly, as `radar-platform-backend` does in this proposal.
+New services should not depend on `radar-auth`. They verify the short-lived identity token issued by Oathkeeper and ask Keto directly, as `radar-platform-backend` does in this proposal. `radar-commons-keto` (radar-commons 1.3.0) provides the Keto clients for this: `KetoReadClient` for checks, batch checks and listing relationships, and `KetoWriteClient` for writing them. `radar-commons-kotlin` adds `ClientCredentialsTokenSource`, a cached client credentials token for calls between services. `radar-auth` and `radar-platform-backend` will move to these shared clients once radar-commons 1.3.0 is released.
 
 ### For operators
 
@@ -74,7 +74,7 @@ flowchart LR
   PB -->|client credentials, through Oathkeeper| PB
 ```
 
-Oathkeeper is deliberately thin. It decides which routes exist and who is calling. Services decide whether the caller may do what they ask.
+Oathkeeper is deliberately thin in this RFC. It decides which routes exist and who is calling. Services decide whether the caller may do what they ask. RFC 0011 builds on this and moves the project-scoped decisions of `radar-platform-backend` to the gateway; ManagementPortal is unchanged by it.
 
 - Routes that match no rule return 404. The Kratos admin and registration APIs and the ManagementPortal webhooks have no rule and are reachable only inside the cluster.
 - Requests to ManagementPortal pass through with their token. ManagementPortal keeps validating it, so calls that do not pass the gateway remain protected.
@@ -88,10 +88,10 @@ Object names are those already used in `EntityDetails`, so no new identifiers ar
 | Namespace | Relations |
 |---|---|
 | `Platform` | `sys_admins` |
-| `Organization` | `platform`, `admins`, `projects` |
-| `Project` | `organization`, `admins`, `owners`, `affiliates`, `analysts`, `participants` |
+| `Organization` | `admins`, `projects` |
+| `Project` | `platform`, `organization`, `admins`, `owners`, `affiliates`, `analysts` |
 | `User` | `organizations`, `projects` |
-| `Subject` | `project`, `self` |
+| `Subject` | `project`, `former_projects`, `self` |
 | `Source` | `subject`, `project` |
 
 Each permission is a Keto permit with the same name, for example `SUBJECT_READ`. The Keto model is written in the Ory Permission Language and generated from the `radar-auth` permission matrix with `./gradlew :radar-auth:generateKetoOpl`. A test fails when the generated file and the matrix differ, so there is one source of truth.
@@ -109,6 +109,10 @@ The Keto-backed oracle takes these steps:
 5. Anything else, including an error or timeout from Keto, is denied.
 
 Decisions are not cached, so a removed role takes effect once its relationship has been deleted from Keto.
+
+Filtered lists, such as the projects a user may see, are answered from Keto too. One platform check settles system administrators. For anyone else, every organization and project of the installation is checked, with bounded concurrency. Scope checks (does the caller hold a permission anywhere) use the same lookup, and ManagementPortal makes one before many of its requests, including requests for a single entity. For callers who are not system administrators, the cost of these requests therefore grows with the size of the installation (see Performance and Open questions).
+
+Two decisions do not use the oracle and stay on token roles in every mode: administrative endpoints guarded by a fixed role, and client credentials tokens, which are allowed on the basis of their scope (step 2).
 
 In shadow mode the token decides. The Keto answer is awaited for at most 200 ms. Differences are logged as `authz_shadow_mismatch` and failures as `authz_shadow_error`.
 
@@ -142,7 +146,7 @@ Projects get an explicit life cycle: `PLANNING`, `ONGOING`, `FOLLOW_UP`, `ENDED`
 
 ### Performance
 
-The change adds one hop through Oathkeeper and one or two Keto checks per request. It was measured against the current design; all services ran in containers on one workstation with 6 CPUs. The figures compare the two designs with each other. They do not predict the latency of a cluster.
+The change adds one hop through Oathkeeper and one or two Keto checks per request for a single entity. In ManagementPortal, lists and scope checks of callers who are not system administrators make one check per organization and project (see Decision flow). It was measured against the current design; all services ran in containers on one workstation with 6 CPUs. The figures compare the two designs with each other. They do not predict the latency of a cluster.
 
 Each figure is the median of three runs of 8 seconds; no run returned an error. "Old" is the current design, where each service checks roles carried in the token. "New" is the design in this RFC. Throughput is requests per second; latencies are in milliseconds.
 
@@ -158,7 +162,7 @@ Each figure is the median of three runs of 8 seconds; no run returned an error. 
 | Get one subject | 5 | 677 | 336 | 6.8 / 9.3 | 12.9 / 26.5 |
 | List subjects | 5 | 157 | 156 | 29.7 / 36.2 | 31.0 / 37.4 |
 
-At a steady 20 requests per second, the medians of the two designs were within 2 ms of each other. During one run the p99 of the administrator's project list rose to 288 ms, against 24 ms in token mode.
+At a steady 20 requests per second, the medians of the two designs were within 2 ms of each other. The ManagementPortal figures will be measured again with a caller who is not a system administrator, in an installation with many projects, since lists and scope checks now ask Keto. During one run the p99 of the administrator's project list rose to 288 ms, against 24 ms in token mode.
 
 **radar-platform-backend**, listing projects through the delegate API. Under the old design the delegate verifies the token itself. Under the new design the request passes through Oathkeeper and the delegate asks Keto. The installation has 50 projects. Caller A has a role in 1 project, and caller B has a role in all 50. Each was measured with a downstream service answering at once ("0 ms") and after 20 ms ("20 ms"), which is closer to a real database:
 
@@ -196,7 +200,7 @@ Compatibility and migration
 
 The change is opt-in and backwards compatible for existing deployments. The API of `radar-auth` is extended and not broken.
 
-Releases have to be published in this order: `radar-auth`, then `radar-jersey` and ManagementPortal, then container images and Helm charts, then RADAR-Kubernetes.
+Releases have to be published in this order: radar-commons 1.3.0, then `radar-auth`, then `radar-jersey`, ManagementPortal and `radar-platform-backend`, then container images and Helm charts, then RADAR-Kubernetes.
 
 A deployment migrates as follows:
 
@@ -215,7 +219,7 @@ Alternatives considered
 -----------------------
 
 - **Do nothing.** This keeps the delay after role changes and the growth of tokens, and each new kind of relationship continues to need a library release.
-- **Authorize at the gateway only.** This would need rules for hundreds of ManagementPortal routes, many of which name the project only in the body. Calls inside the cluster would be unprotected.
+- **Authorize at the gateway only.** This would need rules for hundreds of ManagementPortal routes, many of which name the project only in the body. Calls inside the cluster would be unprotected. RFC 0011 takes this up again for `radar-platform-backend` only, together with a gateway for calls inside the cluster.
 - **Use Keto only for new relationships.** This is less work now, but leaves two permission systems to operate and reason about.
 - **Replace `radar-auth` in all services at once.** This has the cleanest end state, but no gradual adoption and no simple way back.
 - **Other engines, such as OpenFGA, SpiceDB or OPA.** They could express the same model. Keto was preferred because RADAR-base already runs two Ory components with the same configuration style and charts.
@@ -226,7 +230,7 @@ Operational considerations
 - **Rollout:** per deployment, through the steps above. Both charts are installed only when enabled.
 - **Feature flag:** the backend setting, per service.
 - **Monitoring:** Keto and Oathkeeper can expose Prometheus metrics; the charts do not set up scraping yet. Watch Keto check latency and errors, Oathkeeper 5xx responses, the age of the oldest marker in `keto_sync_queue`, and the two shadow log messages.
-- **Capacity:** every authorized request becomes one or two Keto reads. Keto is stateless and scales horizontally on top of PostgreSQL.
+- **Capacity:** every authorized request for a single entity becomes one or two Keto reads; lists and scope checks in ManagementPortal can make one per organization and project. Keto is stateless and scales horizontally on top of PostgreSQL.
 - **Backup:** relationships are derived from the ManagementPortal database and can be rebuilt by a resync.
 - **Rollback:** set the backend to `token`.
 
@@ -255,12 +259,13 @@ Not yet tested: a complete installation on a multi-node cluster, including netwo
 Open questions
 --------------
 
-1. Should filtered lists ("all projects that I may see") be answered by Keto? Until they are, roles have to stay in the tokens.
+1. Filtered lists check every organization and project of the installation. Should they read the caller's own relationships first, as `radar-platform-backend` does, so the cost grows with the caller's roles instead?
 2. Should relationships owned by `radar-platform-backend` move there once it owns the data?
 3. Keto stops after 100 direct members of one relation on an object when it evaluates certain paths. Is this enough for the largest existing projects, or should the limit be raised by default?
 4. Is a circuit breaker for Keto needed, or is the fail-closed behaviour with several replicas sufficient?
 5. When can `token` mode be deprecated?
 6. Should external traffic to ManagementPortal go through Oathkeeper by default in a later release?
+7. Should administrative endpoints and client credentials tokens be decided by Keto as well, so that a removed role or a narrowed client takes effect without waiting for the token to expire?
 
 References
 ----------
@@ -268,4 +273,5 @@ References
 - [Ory Keto documentation](https://www.ory.sh/docs/keto) and the [Ory Permission Language](https://www.ory.sh/docs/keto/reference/ory-permission-language)
 - [Ory Oathkeeper documentation](https://www.ory.sh/docs/oathkeeper)
 - [Zanzibar: Google's Consistent, Global Authorization System](https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/)
-- Draft implementations: [radar-jersey#124](https://github.com/RADAR-base/radar-jersey/pull/124), [radar-platform-backend#13](https://github.com/RADAR-base/radar-platform-backend/pull/13), [radar-self-enrolment-ui#121](https://github.com/RADAR-base/radar-self-enrolment-ui/pull/121), [radar-helm-charts#24690](https://github.com/RADAR-base/radar-helm-charts/pull/24690). Pull requests for ManagementPortal and RADAR-Kubernetes will follow.
+- Implementation: [radar-commons#216](https://github.com/RADAR-base/radar-commons/pull/216) (Keto clients and token source), [ManagementPortal#1093](https://github.com/RADAR-base/ManagementPortal/pull/1093), [radar-jersey#124](https://github.com/RADAR-base/radar-jersey/pull/124), [radar-platform-backend#13](https://github.com/RADAR-base/radar-platform-backend/pull/13), [radar-self-enrolment-ui#121](https://github.com/RADAR-base/radar-self-enrolment-ui/pull/121), [radar-helm-charts#24690](https://github.com/RADAR-base/radar-helm-charts/pull/24690), [RADAR-Kubernetes#398](https://github.com/RADAR-base/RADAR-Kubernetes/pull/398).
+- Follow-up: [RFC 0011: Gateway-decided authorization](0011-gateway-decided-authorization.md).
