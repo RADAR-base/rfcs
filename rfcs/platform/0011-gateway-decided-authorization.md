@@ -104,18 +104,18 @@ authorizer:
        "relation":"SUBJECT_READ","subject_id":SUBJECT}
 ```
 
-**`NAME`** matches ManagementPortal's project names: letters, digits, space and `_ ' . @ -`. The name must contain at least one character that is not a digit (see Rules for writing rules). Whether Oathkeeper matches the encoded form (`%20`, `%27`) or the decoded one is verified in step 1, and the pattern is written for that form.
+**`NAME`** matches ManagementPortal's project names: letters, digits, space and `_ ' . @ -`. The name must contain at least one character that is not a digit (see Rules for writing rules). Oathkeeper v26.2.0 matches and captures the decoded path (a space, not `%20`), while the service receives the path as sent, so the pattern is written for the decoded form: `[A-Za-z0-9 _'.@-]*[A-Za-z _'.@-][A-Za-z0-9 _'.@-]*`.
 
 **`SUBJECT`** is the Keto subject the services use today:
-- `user_name` when the token has one;
+- `user_name` when the token has one; a `user_name` that is not a non-blank string gives an empty subject, which Keto must refuse (the decision test checks this);
 - else `client:<sub>` for a client credentials token;
 - else `sub`.
 
 ```
-{{ if .Extra.user_name }}{{ .Extra.user_name | toJson }}{{ else if and .Extra.client_id (eq (print .Extra.client_id) .Subject) }}{{ print "client:" .Subject | toJson }}{{ else }}{{ .Subject | toJson }}{{ end }}
+{{ if .Extra.user_name }}{{ if and (kindIs "string" .Extra.user_name) (ne (trim (print .Extra.user_name)) "") }}{{ .Extra.user_name | toJson }}{{ else }}""{{ end }}{{ else if and .Extra.client_id (eq (print .Extra.client_id) .Subject) }}{{ printf "client:%s" .Subject | toJson }}{{ else }}{{ .Subject | toJson }}{{ end }}
 ```
 
-An Oathkeeper payload is one template per rule, so this expression is repeated verbatim in every payload, and the lint test fails if any copy differs. It is verified on the pinned Oathkeeper version in step 1.
+An Oathkeeper payload is one template per rule, so this expression is repeated verbatim in every payload, and the lint test fails if any copy differs. It was tested on Oathkeeper v26.2.0. Two details matter there: `print` takes a single argument, so `print "client:" .Subject` fails every client credentials request with 500 and the prefix needs `printf`; and an empty, `null`, `0` or `false` `user_name` falls back to `sub`, as the current identity-token claims do.
 
 ### Rules for writing rules
 
@@ -124,10 +124,10 @@ These were found by testing Oathkeeper v26.2.0. A lint test on the rule files wi
 | Rule | Why |
 |---|---|
 | Pipe every template value through `toJson` | Values are inserted into the JSON as they are. A quote in a path or query value can add fields and change the subject or relation that Keto checks. |
-| Read capture groups from 2 upward | In `<https?>://<[^/;]+>/...`, group 0 is the scheme and group 1 is the `Host` header, which the caller controls. |
+| Read capture groups from 2 upward, and count nested groups | In `<https?>://<[^/;]+>/...`, group 0 is the scheme and group 1 is the `Host` header, which the caller controls. Every `(...)` inside a `<...>` adds a group and shifts the ones after it; an index past the end gives an empty string without an error. Use `(?:...)` inside captures. |
 | Limit every capture that reaches a payload to the identifier's character set; project names must contain a non-digit | `[^/]+` admits anything. An all-digit value is read by the services as ManagementPortal's numeric project ID, so the gateway and the service would decide about different projects. |
 | No path segment admits `;` | Matches the rules shipped today and avoids path-parameter tricks. |
-| Take object IDs from the path, never the query string | Rule matching ignores the query string, so it cannot be constrained. A repeated parameter is checked on its first value and forwarded whole. |
+| Take object IDs from path captures only, never the query string or headers | Rule matching ignores the query string, so it cannot be constrained. A repeated parameter is checked on its first value and forwarded whole. |
 | Separate rules for reads and writes; writes list their methods | No write can fall through to a read rule. |
 | Any rule with the `oauth2_client_credentials` authenticator uses the `id_token` mutator | With `noop` or `header`, Oathkeeper forwards the caller's client ID and secret to the service. |
 
@@ -183,7 +183,7 @@ The checks removed are the project checks on routes that name the project in the
 
 **The internal gateway:**
 - Signs its identity tokens with its own issuer and key.
-- Checks the caller's Hydra client credentials token with the `jwt` authenticator: `scope_strategy: exact`, `target_audience: [internal]`, and the `required_scope` of each rule. These options are verified on the pinned Oathkeeper version in step 2.
+- Checks the caller's Hydra client credentials token with the `jwt` authenticator: `scope_strategy: exact`, `target_audience: [internal]`, and the `required_scope` of each rule. These options were tested on Oathkeeper v26.2.0: `required_scope` without `scope_strategy: exact` refuses every request, and a token without the required scope gets 401.
 - Each service has its own Hydra client with only the scopes it calls.
 - Oathkeeper's `oauth2_client_credentials` authenticator also works, but it puts the client secret on every request in clear HTTP inside the cluster, so it is not used.
 
@@ -274,7 +274,7 @@ Testing strategy
   - no capture group 0 or 1 in payloads;
   - identifier character sets, and project names that cannot be all digits;
   - no `;` in any segment;
-  - no query values in payloads;
+  - payloads read nothing but path captures;
   - identical subject expressions;
   - `id_token` with `oauth2_client_credentials`;
   - no internal route in the public rules;
@@ -292,7 +292,7 @@ Testing strategy
 - **Internal gateway:**
   - a public request to an internal route gets 404;
   - each issuer is refused on the other's routes;
-  - a missing scope gets 403;
+  - a missing scope gets 401;
   - a direct call between services is refused where policies are enforced.
 - **Upgrade test:** new images behind old rules fail the chart's smoke test.
 
